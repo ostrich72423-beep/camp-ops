@@ -36,8 +36,11 @@ function seedData() {
     { id: 'd_life', name: '生活輔導部門', subDepts: [
       { id: 'sd_life_1', name: '小隊輔導' }, { id: 'sd_life_2', name: '寢室生輔' }, { id: 'sd_life_3', name: '特殊需求關懷' }
     ]},
-    { id: 'd_worship', name: '敬拜/靈修部門', subDepts: [
-      { id: 'sd_worship_1', name: '敬拜團' }, { id: 'sd_worship_2', name: '主領/司會' }, { id: 'sd_worship_3', name: '禱告祭壇' }
+    { id: 'd_worship', name: '敬拜部門', subDepts: [
+      { id: 'sd_worship_1', name: '敬拜團' }, { id: 'sd_worship_2', name: '主領/司會' }
+    ]},
+    { id: 'd_devotion', name: '靈修部門', subDepts: [
+      { id: 'sd_worship_3', name: '禱告祭壇' }
     ]},
     { id: 'd_teach', name: '教學/信息部門', subDepts: [
       { id: 'sd_teach_1', name: '講員協助' }, { id: 'sd_teach_2', name: '分組討論帶領' }, { id: 'sd_teach_3', name: '教材製作' }
@@ -45,9 +48,11 @@ function seedData() {
     { id: 'd_med', name: '醫護部門', subDepts: [
       { id: 'sd_med_1', name: '駐點醫護' }, { id: 'sd_med_2', name: '巡診' }
     ]},
-    { id: 'd_tech', name: '器材/場佈/影音部門', subDepts: [
-      { id: 'sd_tech_1', name: '燈光音控' }, { id: 'sd_tech_2', name: '直播攝影' },
+    { id: 'd_tech', name: '器材/場佈部門', subDepts: [
       { id: 'sd_tech_3', name: '場地佈置' }, { id: 'sd_tech_4', name: '器材維護' }
+    ]},
+    { id: 'd_av', name: '影音部門', subDepts: [
+      { id: 'sd_tech_1', name: '燈光音控' }, { id: 'sd_tech_2', name: '直播攝影' }
     ]},
     { id: 'd_meal', name: '膳食部門', subDepts: [
       { id: 'sd_meal_1', name: '採買' }, { id: 'sd_meal_2', name: '備餐' }, { id: 'sd_meal_3', name: '餐後清潔' }
@@ -79,7 +84,7 @@ function seedData() {
       attendance: { day1: true, day2: true, day3: true, day4: true, day5: true },
       status: { value: 'sos', taskText: 'SOS｜舞台器材倒塌，需支援', updatedAt: '14:16' } },
     { id: 's_chang', name: '張家豪', phone: '0955-000-301', emergency: '', skills: ['駕照'],
-      assignments: [{ deptId: 'd_tech', subDeptId: 'sd_tech_1' }],
+      assignments: [{ deptId: 'd_av', subDeptId: 'sd_tech_1' }],
       attendance: { day1: true, day2: true, day3: true, day4: true, day5: true },
       status: { value: 'on_track', taskText: '大操場音控', updatedAt: '14:10' } },
     { id: 's_wu', name: '吳姿穎', phone: '0966-000-401', emergency: '', skills: [],
