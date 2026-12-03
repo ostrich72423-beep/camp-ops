@@ -3228,7 +3228,9 @@ document.getElementById('applyForm').addEventListener('submit', async e => {
   const deptIds = Array.from(document.querySelectorAll('input[name=applyDept]:checked')).map(cb => cb.value);
   if (!name) { setAuthError('applyError', '請填寫姓名。'); return; }
   /* 學員不屬於任何服事部門，其餘身分至少要選一個，否則總召無從判斷 */
-  if (identity !== 'camper' && !deptIds.length) {
+  /* 新資料庫還沒有任何部門時（第一位總召註冊），不能要求勾選 */
+  const hasDeptOptions = document.querySelectorAll('input[name=applyDept]').length > 0;
+  if (identity !== 'camper' && hasDeptOptions && !deptIds.length) {
     setAuthError('applyError', '請至少勾選一個服事部門。'); return;
   }
   btn.disabled = true; btn.textContent = '送出中…';
