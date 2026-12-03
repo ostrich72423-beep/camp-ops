@@ -414,7 +414,7 @@ const Cloud = (function () {
   /* 註冊只建立登入身分，不會給任何資料權限——要等 requestAccess() 送審、
      總召開通後才通得過 is_signed_in()。 */
   async function signUp(email, password) {
-    const { data, error } = await sb.auth.signUp({ email, password });
+    const { data, error } = await sb.auth.signUp({ email, password, options: { emailRedirectTo: location.origin + location.pathname } });
     if (error) throw error;
     /* 專案若開啟信箱確認，這裡不會有 session，要先收信 */
     return { needsConfirm: !data.session, data };
