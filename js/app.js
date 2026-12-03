@@ -2,7 +2,7 @@
    權限模型（v2）：帳號 = 同工 × 角色；角色 = 範圍(scopeType) + 能力旗標(caps)，角色可自由增刪 */
 
 let DATA = {};              /* 由 boot() 載入：單機模式讀 localStorage，雲端模式讀 Supabase */
-let currentView = 'departments';
+let currentView = 'tasks';
 let currentAccountId = 'a_admin';
 
 /* 能力旗標定義（程式碼層的字典；角色勾選哪些旗標存在資料裡，每屆可自由配置） */
@@ -17,7 +17,9 @@ const CAPS = {
   manage_dorms: '管理寢室分配',
   manage_squads: '管理小隊編制',
   manage_rollcall: '操作熄燈／起床點名',
-  broadcast_notice: '發送公告通知'
+  broadcast_notice: '發送公告通知',
+  manage_tasks: '管理全部籌備項目',
+  moderate_board: '管理討論區'
 };
 
 const SCOPE_TYPES = {
@@ -2439,6 +2441,535 @@ function renderCampers() {
   });
 }
 
+/* ================= 籌備進度（各部門籌備／執行項目、甘特圖、提醒、總召總覽） =================
+   權限：有「管理全部籌備項目」能力的人（總召）可以改全部；其他人只能改自己所屬部門的項目。
+   資料庫端 prep_tasks 的 RLS 也是同一條規則（in_my_department）。 */
+const TASK_STATUS = { todo: '未開始', doing: '進行中', done: '已完成', blocked: '卡住了' };
+const TASK_PHASE = { prep: '籌備', exec: '營期執行' };
+let taskMode = 'overview';
+let taskDeptFilter = 'all';
+let taskPhaseFilter = 'all';
+
+function campInfo() { return (DATA.campSessions && DATA.campSessions[0]) || { id: 'current', name: '青少年營隊', startDate: '', endDate: '' }; }
+function daysBetween(a, b) { return Math.round((new Date(b + 'T00:00:00') - new Date(a + 'T00:00:00')) / 86400000); }
+function fmtMD(iso) { if (!iso) return ''; const [, m, d] = iso.split('-'); return `${+m}/${+d}`; }
+function canEditTask(t) { return can('manage_tasks') || (!!t.deptId && myDeptIds().has(t.deptId)); }
+function canAddTask() { return can('manage_tasks') || myDeptIds().size > 0; }
+function taskOverdue(t) { return t.status !== 'done' && t.dueDate && t.dueDate < todayIso(); }
+function taskDeptName(t) { const d = getDept(t.deptId); return d ? d.name : '未指定部門'; }
+
+/* 我的提醒：負責人是我，或沒指定負責人但屬於我的部門；在「到期前 N 天」內或已逾期 */
+function myReminders() {
+  const me = myStaff(); const mine = myDeptIds(); const today = todayIso();
+  return (DATA.prepTasks || []).filter(t => {
+    if (t.status === 'done' || !t.dueDate) return false;
+    const isMine = (me && t.ownerStaffId === me.id) || (!t.ownerStaffId && t.deptId && mine.has(t.deptId));
+    if (!isMine) return false;
+    return daysBetween(today, t.dueDate) <= (t.remindDays == null ? 3 : t.remindDays);
+  }).sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+}
+
+function renderReminders() {
+  const bar = document.getElementById('reminderBar'); const badge = document.getElementById('taskBadge');
+  if (!bar || !DATA || !DATA.prepTasks) return;
+  const list = myReminders();
+  const overdueAll = can('manage_tasks') ? DATA.prepTasks.filter(taskOverdue).length : 0;
+  const n = list.length;
+  if (badge) { badge.hidden = !(n || overdueAll); badge.textContent = n || overdueAll; }
+  if ((!n && !overdueAll) || currentView === 'tasks') { bar.hidden = true; return; }
+  const today = todayIso();
+  const first = list[0];
+  let msg = '';
+  if (n) {
+    const d = daysBetween(today, first.dueDate);
+    msg = `你有 <b>${n}</b> 項籌備工作要注意：「${esc(first.title)}」${d < 0 ? `已逾期 ${-d} 天` : d === 0 ? '今天到期' : `${d} 天後到期`}${n > 1 ? `，還有另外 ${n - 1} 項` : ''}。`;
+  }
+  if (overdueAll) msg += `${msg ? ' ' : ''}全營隊共有 <b>${overdueAll}</b> 項逾期。`;
+  bar.innerHTML = `<span>⏰ ${msg}</span><button class="btn small" id="reminderGo">查看</button>`;
+  bar.hidden = false;
+  document.getElementById('reminderGo').addEventListener('click', () => switchView('tasks', n ? 'mine' : 'overview'));
+}
+
+function switchView(view, mode) {
+  if (mode) { if (view === 'tasks') taskMode = mode; }
+  currentView = view;
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.getAttribute('data-view') === view));
+  renderView();
+  window.scrollTo(0, 0);
+}
+
+function visibleTasks() {
+  let list = (DATA.prepTasks || []).slice();
+  if (taskDeptFilter === 'mine') { const mine = myDeptIds(); list = list.filter(t => mine.has(t.deptId)); }
+  else if (taskDeptFilter !== 'all') list = list.filter(t => (t.deptId || 'none') === taskDeptFilter);
+  if (taskPhaseFilter !== 'all') list = list.filter(t => t.phase === taskPhaseFilter);
+  return list;
+}
+
+function taskRowHtml(t, showDept) {
+  const today = todayIso(); const owner = getStaff(t.ownerStaffId);
+  const d = t.dueDate ? daysBetween(today, t.dueDate) : null;
+  const when = !t.dueDate ? '未訂期限' : t.status === 'done' ? `${fmtMD(t.dueDate)} 完成` :
+    d < 0 ? `<span class="err">逾期 ${-d} 天</span>` : d === 0 ? '<span class="warn-t">今天到期</span>' : `${fmtMD(t.dueDate)}（${d} 天後）`;
+  return `<div class="task-row st-${t.status}" data-task="${t.id}">
+    <span class="task-dot"></span>
+    <div class="task-main"><div class="task-title">${esc(t.title)}</div>
+      <div class="task-meta">${showDept ? esc(taskDeptName(t)) + '・' : ''}${TASK_PHASE[t.phase] || ''}${owner ? '・' + esc(owner.name) : ''}・${TASK_STATUS[t.status]}</div></div>
+    <div class="task-when">${when}</div></div>`;
+}
+
+function renderTasks() {
+  const root = document.getElementById('view-root');
+  const camp = campInfo(); const today = todayIso();
+  const all = DATA.prepTasks || [];
+  const countdown = camp.startDate ? daysBetween(today, camp.startDate) : null;
+
+  let html = `<div class="section-toolbar">
+    <h2>籌備進度</h2>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button class="btn" id="icsBtn" title="下載後用手機或 Google 日曆開啟，到期前會跳提醒">📅 加入我的行事曆</button>
+      ${can('manage_schedule') ? '<button class="btn" id="campDateBtn">營隊日期</button>' : ''}
+      ${can('manage_tasks') ? '<button class="btn" id="fromMsBtn">從籌備管制點產生</button>' : ''}
+      ${canAddTask() ? '<button class="btn primary" id="addTaskBtn">＋ 新增項目</button>' : ''}
+    </div></div>
+  <div class="camp-banner">${camp.startDate
+      ? `<b>${esc(camp.name)}</b>　${fmtMD(camp.startDate)}${camp.endDate ? '–' + fmtMD(camp.endDate) : ''}　<span class="countdown">${countdown > 0 ? `倒數 ${countdown} 天` : countdown >= -((camp.endDate ? daysBetween(camp.startDate, camp.endDate) : 0)) ? '營隊進行中' : '營隊已結束'}</span>`
+      : `還沒設定營隊日期${can('manage_schedule') ? '，按右上「營隊日期」設定後，甘特圖會標出營期並倒數。' : '。'}`}</div>
+  <div class="mode-switch" style="margin-bottom:14px;">
+    <button class="${taskMode === 'overview' ? 'active' : ''}" data-tmode="overview">總覽</button>
+    <button class="${taskMode === 'gantt' ? 'active' : ''}" data-tmode="gantt">甘特圖</button>
+    <button class="${taskMode === 'mine' ? 'active' : ''}" data-tmode="mine">我的提醒${myReminders().length ? `（${myReminders().length}）` : ''}</button>
+  </div>`;
+
+  if (taskMode === 'overview') {
+    const done = all.filter(t => t.status === 'done').length;
+    const overdue = all.filter(taskOverdue);
+    const soon = all.filter(t => t.status !== 'done' && t.dueDate && t.dueDate >= today && daysBetween(today, t.dueDate) <= 14)
+      .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+    const blocked = all.filter(t => t.status === 'blocked');
+    const stat = (n, label, cls) => `<div class="stat ${cls || ''}"><b>${n}</b><span>${label}</span></div>`;
+    html += `<div class="stat-row">
+      ${stat(all.length ? Math.round(done / all.length * 100) + '%' : '—', `完成率（${done}/${all.length}）`)}
+      ${stat(overdue.length, '逾期', overdue.length ? 'bad' : '')}${stat(soon.length, '14 天內到期', soon.length ? 'warnc' : '')}
+      ${stat(blocked.length, '卡住了', blocked.length ? 'bad' : '')}</div>`;
+
+    /* 各部門進度：總召一眼看出哪個部門落後 */
+    const groups = [...DATA.departments.map(d => ({ id: d.id, name: d.name })), { id: null, name: '未指定部門' }]
+      .map(g => ({ ...g, tasks: all.filter(t => (t.deptId || null) === g.id) })).filter(g => g.tasks.length);
+    html += `<h3 class="sub-h">各部門進度</h3><div class="dept-progress">`;
+    if (!groups.length) html += `<div class="empty-hint">還沒有任何籌備項目。${canAddTask() ? '按「＋ 新增項目」開始，或由總召從籌備管制點一次產生。' : ''}</div>`;
+    groups.forEach(g => {
+      const n = g.tasks.length, dn = g.tasks.filter(t => t.status === 'done').length;
+      const od = g.tasks.filter(taskOverdue).length, bl = g.tasks.filter(t => t.status === 'blocked').length;
+      const next = g.tasks.filter(t => t.status !== 'done' && t.dueDate).sort((a, b) => a.dueDate.localeCompare(b.dueDate))[0];
+      html += `<div class="dp-row" data-dept-jump="${g.id || 'none'}">
+        <div class="dp-name">${esc(g.name)}</div>
+        <div class="dp-bar"><span style="width:${Math.round(dn / n * 100)}%"></span></div>
+        <div class="dp-num">${dn}/${n}</div>
+        <div class="dp-flags">${od ? `<span class="pill-bad">逾期 ${od}</span>` : ''}${bl ? `<span class="pill-bad">卡住 ${bl}</span>` : ''}</div>
+        <div class="dp-next">${next ? `下一個：${esc(next.title)}（${fmtMD(next.dueDate)}）` : '<span class="muted">沒有待辦</span>'}</div>
+      </div>`;
+    });
+    html += `</div>`;
+    if (overdue.length || blocked.length) {
+      html += `<h3 class="sub-h">需要關心</h3><div class="task-list">${[...overdue, ...blocked.filter(t => !overdue.includes(t))].map(t => taskRowHtml(t, true)).join('')}</div>`;
+    }
+    html += `<h3 class="sub-h">14 天內到期</h3><div class="task-list">${soon.map(t => taskRowHtml(t, true)).join('') || '<div class="empty-hint">沒有</div>'}</div>`;
+  }
+
+  if (taskMode === 'mine') {
+    const rem = myReminders();
+    const me = myStaff(); const mine = myDeptIds();
+    const myAll = all.filter(t => t.status !== 'done' && ((me && t.ownerStaffId === me.id) || (t.deptId && mine.has(t.deptId))))
+      .sort((a, b) => (a.dueDate || '9').localeCompare(b.dueDate || '9'));
+    if (!me) html += `<div class="locked-note">你的帳號還沒有連到同工資料，所以系統不知道哪些項目是你的。請總召在「角色與帳號」把帳號連到你的同工名字。</div>`;
+    html += `<h3 class="sub-h">現在要注意（${rem.length}）</h3><div class="task-list">${rem.map(t => taskRowHtml(t, true)).join('') || '<div class="empty-hint">目前沒有快到期的項目 👍</div>'}</div>
+      <h3 class="sub-h">我和我部門所有未完成的項目（${myAll.length}）</h3><div class="task-list">${myAll.map(t => taskRowHtml(t, true)).join('') || '<div class="empty-hint">沒有</div>'}</div>
+      <p class="hint-text">提醒規則：每個項目可以設「到期前幾天提醒」（預設 3 天）。打開系統時上方會出現提醒；想在手機上收到通知，按「📅 加入我的行事曆」，用手機行事曆開啟下載的檔案，到期前會自動跳通知。</p>`;
+  }
+
+  if (taskMode === 'gantt') {
+    const deptOpts = [['all', '全部部門'], ['mine', '我的部門'], ...DATA.departments.map(d => [d.id, d.name]), ['none', '未指定部門']];
+    html += `<div class="section-toolbar">
+      <select id="taskDeptFilter">${deptOpts.map(([v, l]) => `<option value="${v}" ${taskDeptFilter === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
+      <select id="taskPhaseFilter">${[['all', '籌備＋執行'], ['prep', '只看籌備'], ['exec', '只看營期執行']].map(([v, l]) => `<option value="${v}" ${taskPhaseFilter === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    </div>`;
+    html += ganttHtml(visibleTasks(), camp);
+  }
+  root.innerHTML = html;
+
+  root.querySelectorAll('[data-tmode]').forEach(b => b.addEventListener('click', () => { taskMode = b.getAttribute('data-tmode'); renderTasks(); }));
+  root.querySelectorAll('[data-task]').forEach(el => el.addEventListener('click', () => openTaskEditor(DATA.prepTasks.find(t => t.id === el.getAttribute('data-task')))));
+  root.querySelectorAll('[data-dept-jump]').forEach(el => el.addEventListener('click', () => { taskDeptFilter = el.getAttribute('data-dept-jump'); taskMode = 'gantt'; renderTasks(); }));
+  const f1 = document.getElementById('taskDeptFilter'); if (f1) f1.addEventListener('change', e => { taskDeptFilter = e.target.value; renderTasks(); });
+  const f2 = document.getElementById('taskPhaseFilter'); if (f2) f2.addEventListener('change', e => { taskPhaseFilter = e.target.value; renderTasks(); });
+  const add = document.getElementById('addTaskBtn'); if (add) add.addEventListener('click', () => openTaskEditor(null));
+  document.getElementById('icsBtn').addEventListener('click', exportTasksIcs);
+  const cd = document.getElementById('campDateBtn'); if (cd) cd.addEventListener('click', openCampDateEditor);
+  const fm = document.getElementById('fromMsBtn'); if (fm) fm.addEventListener('click', tasksFromMilestones);
+}
+
+/* 甘特圖：依部門分組，每列一個項目；橫軸是日期，標出今天與營期 */
+function ganttHtml(list, camp) {
+  const dated = list.filter(t => t.startDate || t.dueDate);
+  const undated = list.filter(t => !t.startDate && !t.dueDate);
+  if (!dated.length) return `<div class="empty-hint">這個篩選條件下沒有排定日期的項目。</div>` + (undated.length ? `<h3 class="sub-h">未排日期</h3><div class="task-list">${undated.map(t => taskRowHtml(t, true)).join('')}</div>` : '');
+  const today = todayIso();
+  const pts = dated.flatMap(t => [t.startDate || t.dueDate, t.dueDate || t.startDate]).concat([today]);
+  if (camp.startDate) pts.push(camp.startDate, camp.endDate || camp.startDate);
+  pts.sort();
+  const min = addDays(pts[0], -3), max = addDays(pts[pts.length - 1], 4);
+  const span = daysBetween(min, max) + 1;
+  const ppd = span > 240 ? 4 : span > 120 ? 7 : span > 60 ? 12 : 20;   // 每天幾像素
+  const width = span * ppd;
+  const x = iso => daysBetween(min, iso) * ppd;
+
+  /* 月份與週的刻度 */
+  let ticks = '';
+  for (let i = 0; i < span; i++) {
+    const iso = addDays(min, i); const d = new Date(iso + 'T00:00:00');
+    if (d.getDate() === 1 || i === 0) ticks += `<span class="g-month" style="left:${i * ppd}px">${d.getMonth() + 1} 月</span>`;
+    if (d.getDay() === 1) ticks += `<span class="g-week" style="left:${i * ppd}px">${ppd >= 12 ? fmtMD(iso) : ''}</span>`;
+  }
+  const overlays = `<div class="g-today" style="left:${x(today)}px" title="今天"></div>` +
+    (camp.startDate ? `<div class="g-camp" style="left:${x(camp.startDate)}px;width:${(daysBetween(camp.startDate, camp.endDate || camp.startDate) + 1) * ppd}px" title="營期"></div>` : '');
+
+  const groups = [...DATA.departments.map(d => ({ id: d.id, name: d.name })), { id: null, name: '未指定部門' }]
+    .map(g => ({ ...g, tasks: dated.filter(t => (t.deptId || null) === g.id).sort((a, b) => (a.startDate || a.dueDate).localeCompare(b.startDate || b.dueDate)) }))
+    .filter(g => g.tasks.length);
+
+  let rows = '';
+  groups.forEach(g => {
+    rows += `<div class="g-row g-group"><div class="g-label">${esc(g.name)}</div><div class="g-track" style="width:${width}px">${overlays}</div></div>`;
+    g.tasks.forEach(t => {
+      const s = t.startDate || t.dueDate, e = t.dueDate || t.startDate;
+      const left = x(s), w = Math.max(ppd, (daysBetween(s, e) + 1) * ppd);
+      const cls = taskOverdue(t) ? 'overdue' : t.status;
+      const owner = getStaff(t.ownerStaffId);
+      rows += `<div class="g-row"><div class="g-label" data-task="${t.id}" title="${esc(t.title)}">${esc(t.title)}<small>${owner ? esc(owner.name) : ''}</small></div>
+        <div class="g-track" style="width:${width}px">${overlays}
+          <div class="g-bar b-${cls}" data-task="${t.id}" style="left:${left}px;width:${w}px" title="${esc(t.title)}｜${fmtMD(s)}–${fmtMD(e)}｜${TASK_STATUS[t.status]}">
+            <span>${w > 60 ? esc(t.title) : ''}</span></div></div></div>`;
+    });
+  });
+  return `<div class="g-legend"><span class="lg b-todo"></span>未開始<span class="lg b-doing"></span>進行中<span class="lg b-done"></span>已完成<span class="lg b-blocked"></span>卡住了<span class="lg b-overdue"></span>逾期<span class="lg g-today-lg"></span>今天${camp.startDate ? '<span class="lg g-camp-lg"></span>營期' : ''}</div>
+    <div class="gantt"><div class="g-row g-head"><div class="g-label"></div><div class="g-track" style="width:${width}px">${ticks}${overlays}</div></div>${rows}</div>
+    ${undated.length ? `<h3 class="sub-h">未排日期（${undated.length}）</h3><div class="task-list">${undated.map(t => taskRowHtml(t, true)).join('')}</div>` : ''}
+    <p class="hint-text">點項目可以編輯。手機上甘特圖可以左右滑動。</p>`;
+}
+
+function openTaskEditor(t) {
+  const isNew = !t;
+  if (!isNew && !canEditTask(t)) {
+    const owner = getStaff(t.ownerStaffId);
+    showModal(t.title, `<p class="hint-text" style="margin-top:0;">${esc(taskDeptName(t))}・${TASK_PHASE[t.phase]}・${TASK_STATUS[t.status]}</p>
+      <p>期間：${fmtMD(t.startDate) || '—'} ～ ${fmtMD(t.dueDate) || '—'}<br>負責人：${owner ? esc(owner.name) : '未指定'}</p>
+      ${t.notes ? `<p style="white-space:pre-wrap;">${esc(t.notes)}</p>` : ''}<p class="hint-text">這不是你部門的項目，只能檢視。</p>`,
+      `<button class="btn" id="cancelBtn">關閉</button>`);
+    document.getElementById('cancelBtn').addEventListener('click', closeModal);
+    return;
+  }
+  const mine = myDeptIds();
+  const depts = can('manage_tasks') ? DATA.departments : DATA.departments.filter(d => mine.has(d.id));
+  t = t || { title: '', deptId: depts[0] ? depts[0].id : null, phase: 'prep', startDate: todayIso(), dueDate: addDays(todayIso(), 14), ownerStaffId: null, status: 'todo', notes: '', remindDays: 3 };
+  const staffOpts = DATA.staff.slice().sort((a, b) => {
+    const ia = a.assignments.some(x => x.deptId === t.deptId) ? 0 : 1, ib = b.assignments.some(x => x.deptId === t.deptId) ? 0 : 1;
+    return ia - ib || a.name.localeCompare(b.name, 'zh-Hant');
+  });
+  const body = `
+    <div class="field"><label>項目名稱 *</label><input type="text" id="f_t_title" value="${esc(t.title)}" placeholder="例：遊戲關卡設計定稿"></div>
+    <div class="field-row">
+      <div class="field"><label>部門</label><select id="f_t_dept">${can('manage_tasks') ? `<option value="">（未指定）</option>` : ''}${depts.map(d => `<option value="${d.id}" ${t.deptId === d.id ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</select></div>
+      <div class="field"><label>階段</label><select id="f_t_phase">${Object.entries(TASK_PHASE).map(([v, l]) => `<option value="${v}" ${t.phase === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+    </div>
+    <div class="field-row">
+      <div class="field"><label>開始</label><input type="date" id="f_t_start" value="${esc(t.startDate || '')}"></div>
+      <div class="field"><label>到期</label><input type="date" id="f_t_due" value="${esc(t.dueDate || '')}"></div>
+    </div>
+    <div class="field-row">
+      <div class="field"><label>負責人</label><select id="f_t_owner"><option value="">（部門全體）</option>${staffOpts.map(s => `<option value="${s.id}" ${t.ownerStaffId === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></div>
+      <div class="field"><label>狀態</label><select id="f_t_status">${Object.entries(TASK_STATUS).map(([v, l]) => `<option value="${v}" ${t.status === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+    </div>
+    <div class="field"><label>到期前幾天提醒</label><select id="f_t_remind">${[0, 1, 2, 3, 5, 7, 14].map(n => `<option value="${n}" ${(t.remindDays == null ? 3 : t.remindDays) === n ? 'selected' : ''}>${n === 0 ? '到期當天' : n + ' 天前'}</option>`).join('')}</select></div>
+    <div class="field"><label>備註</label><textarea id="f_t_notes" rows="3" placeholder="完成標準、要找誰、相關連結">${esc(t.notes || '')}</textarea></div>`;
+  showModal(isNew ? '新增籌備項目' : '編輯籌備項目', body,
+    `${!isNew ? '<button class="btn danger" id="delBtn">刪除</button>' : ''}<button class="btn" id="cancelBtn">取消</button><button class="btn primary" id="submitBtn">${isNew ? '新增' : '儲存'}</button>`);
+  document.getElementById('cancelBtn').addEventListener('click', closeModal);
+  if (!isNew) document.getElementById('delBtn').addEventListener('click', async () => {
+    if (!confirm(`確定刪除「${t.title}」？`)) return;
+    DATA.prepTasks = DATA.prepTasks.filter(x => x.id !== t.id);
+    logActivity(DATA, `刪除籌備項目「${t.title}」`);
+    await save(); closeModal(); renderView();
+  });
+  document.getElementById('submitBtn').addEventListener('click', async () => {
+    const title = document.getElementById('f_t_title').value.trim();
+    if (!title) { alert('請輸入項目名稱'); return; }
+    const startDate = document.getElementById('f_t_start').value, dueDate = document.getElementById('f_t_due').value;
+    if (startDate && dueDate && startDate > dueDate) { alert('開始日期不能晚於到期日期'); return; }
+    const deptId = document.getElementById('f_t_dept').value || null;
+    if (!can('manage_tasks') && !mine.has(deptId)) { alert('只能新增自己部門的項目'); return; }
+    const status = document.getElementById('f_t_status').value;
+    const wasDone = t.status === 'done';
+    Object.assign(t, { title, deptId, phase: document.getElementById('f_t_phase').value, startDate, dueDate,
+      ownerStaffId: document.getElementById('f_t_owner').value || null, status,
+      remindDays: +document.getElementById('f_t_remind').value, notes: document.getElementById('f_t_notes').value.trim() });
+    if (status === 'done' && !wasDone) t.doneAt = new Date().toISOString();
+    if (status !== 'done') t.doneAt = null;
+    if (isNew) { t.id = uid('tk'); DATA.prepTasks.push(t); }
+    logActivity(DATA, `${isNew ? '新增' : '更新'}籌備項目「${title}」（${TASK_STATUS[status]}）`);
+    await save(); closeModal(); renderView();
+  });
+}
+
+function openCampDateEditor() {
+  const c = campInfo();
+  showModal('營隊名稱與日期', `
+    <div class="field"><label>營隊名稱</label><input type="text" id="f_cp_name" value="${esc(c.name || '')}"></div>
+    <div class="field-row">
+      <div class="field"><label>開始日期</label><input type="date" id="f_cp_start" value="${esc(c.startDate || '')}"></div>
+      <div class="field"><label>結束日期</label><input type="date" id="f_cp_end" value="${esc(c.endDate || '')}"></div>
+    </div>`, `<button class="btn" id="cancelBtn">取消</button><button class="btn primary" id="submitBtn">儲存</button>`);
+  document.getElementById('cancelBtn').addEventListener('click', closeModal);
+  document.getElementById('submitBtn').addEventListener('click', async () => {
+    const start = document.getElementById('f_cp_start').value, end = document.getElementById('f_cp_end').value;
+    if (start && end && start > end) { alert('結束日期不能早於開始日期'); return; }
+    if (!DATA.campSessions || !DATA.campSessions.length) DATA.campSessions = [{ id: 'current' }];
+    Object.assign(DATA.campSessions[0], { name: document.getElementById('f_cp_name').value.trim() || '青少年營隊', startDate: start, endDate: end });
+    logActivity(DATA, `營隊日期設為 ${start || '未定'}～${end || '未定'}`);
+    await save(); closeModal(); renderView();
+  });
+}
+
+/* 「T-12週」這類管制點 → 以營隊開始日倒推出到期日，開始日抓到期前兩週 */
+async function tasksFromMilestones() {
+  const camp = campInfo();
+  if (!camp.startDate) { alert('請先按「營隊日期」設定開始日期，系統才能從「T-12週」倒推出日期。'); return; }
+  const existing = new Set((DATA.prepTasks || []).map(t => t.title));
+  const findDept = txt => {
+    const parts = String(txt || '').split(/[＋+、,，\/→]/).map(x => x.trim()).filter(x => x && !/^(總召|全|各)/.test(x)).map(x => x.replace(/(主導|部門|部)$/g, '').replace(/部$/, ''));
+    /* 攻略裡的舊部門稱呼 → 系統部門名稱的關鍵字 */
+    const ALIAS = { 行政: '總務', 課程: '教學', 活動: '節目', 媒體: '影音', 隊輔: '生活輔導', 辦公室: '總務', 敬拜: '敬拜', 醫護: '醫護' };
+    for (const p of parts) {
+      const key = ALIAS[p.slice(0, 2)] || ALIAS[p.slice(0, 3)] || p.slice(0, 2);
+      const d = DATA.departments.find(dd => dd.name.includes(key)); if (d) return d.id;
+    }
+    return null;
+  };
+  const fresh = DATA.milestones.filter(m => !existing.has(m.title)).map(m => {
+    const w = parseInt(String(m.phase).replace(/[^\d]/g, ''), 10);
+    const due = isNaN(w) ? '' : addDays(camp.startDate, -w * 7);
+    return { id: uid('tk'), title: m.title, deptId: findDept(m.dept), phase: 'prep', startDate: due ? addDays(due, -14) : '', dueDate: due,
+      ownerStaffId: null, status: m.done ? 'done' : 'todo', notes: [m.dept ? '原負責：' + m.dept : '', m.criteria ? '完成判準：' + m.criteria : ''].filter(Boolean).join('\n'), remindDays: 7 };
+  });
+  if (!fresh.length) { alert('籌備管制點都已經產生過了。'); return; }
+  if (!confirm(`會依營隊開始日 ${camp.startDate} 倒推，新增 ${fresh.length} 個籌備項目（已有同名的跳過）。部門對不上的會放在「未指定部門」。繼續？`)) return;
+  DATA.prepTasks = (DATA.prepTasks || []).concat(fresh);
+  logActivity(DATA, `從籌備管制點產生 ${fresh.length} 個籌備項目`);
+  await save(); taskMode = 'gantt'; renderView();
+}
+
+/* 匯出 .ics：手機行事曆開啟後，每個項目到期前會跳通知（VALARM） */
+function exportTasksIcs() {
+  const me = myStaff(); const mine = myDeptIds();
+  let list = (DATA.prepTasks || []).filter(t => t.status !== 'done' && t.dueDate);
+  const scopeMine = !!(me || mine.size);
+  if (scopeMine) list = list.filter(t => (me && t.ownerStaffId === me.id) || (t.deptId && mine.has(t.deptId)));
+  if (!list.length) { alert(scopeMine ? '你和你的部門目前沒有排定期限的未完成項目。' : '目前沒有排定期限的未完成項目。'); return; }
+  const ymd = iso => iso.replace(/-/g, '');
+  const escI = t => String(t || '').replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/([,;])/g, '\\$1');
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z';
+  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//camp-ops//prep-tasks//ZH', 'CALSCALE:GREGORIAN', 'X-WR-CALNAME:營隊籌備'];
+  list.forEach(t => {
+    const r = t.remindDays == null ? 3 : t.remindDays;
+    lines.push('BEGIN:VEVENT', `UID:${t.id}@camp-ops`, `DTSTAMP:${stamp}`,
+      `DTSTART;VALUE=DATE:${ymd(t.dueDate)}`, `DTEND;VALUE=DATE:${ymd(addDays(t.dueDate, 1))}`,
+      `SUMMARY:${escI('【營隊】' + t.title + ' 到期')}`, `DESCRIPTION:${escI(taskDeptName(t) + (t.notes ? '\n' + t.notes : ''))}`,
+      'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${escI(t.title)}`, `TRIGGER:-P${r}DT-9H`, 'END:VALARM',
+      'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${escI(t.title + ' 今天到期')}`, 'TRIGGER:PT9H', 'END:VALARM',
+      'END:VEVENT');
+  });
+  lines.push('END:VCALENDAR');
+  const blob = new Blob([lines.join('\r\n')], { type: 'text/calendar;charset=utf-8' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = '營隊籌備提醒.ics';
+  document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+}
+
+/* ================= 討論區（籌備期腦力激盪） =================
+   所有已開通的同工都看得到、都能發文與回覆。作者能改／刪自己的；
+   有「管理討論區」能力的人可以置頂、標記採納、結束討論。 */
+const BOARD_CATS = { idea: '點子發想', program: '節目活動', care: '學員關懷', admin: '行政總務', spiritual: '靈修信息', other: '其他' };
+const BOARD_STATUS = { open: '討論中', adopted: '已採納', closed: '已結束' };
+let boardCat = 'all', boardStatus = 'active', boardSort = 'recent';
+const boardOpen = new Set();
+
+function myAccountId() { return currentAccount().id; }
+function relTime(iso) {
+  if (!iso) return '';
+  const m = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
+  if (m < 1) return '剛剛'; if (m < 60) return m + ' 分鐘前';
+  const h = Math.round(m / 60); if (h < 24) return h + ' 小時前';
+  const d = Math.round(h / 24); if (d < 30) return d + ' 天前';
+  return new Date(iso).toLocaleDateString('zh-TW');
+}
+
+function renderBoard() {
+  const root = document.getElementById('view-root');
+  const topics = DATA.boardTopics || [], replies = DATA.boardReplies || [], votes = DATA.boardVotes || [];
+  const me = myAccountId(); const mod = can('moderate_board');
+  const lastAct = t => replies.filter(r => r.topicId === t.id).reduce((m, r) => r.createdAt > m ? r.createdAt : m, t.updatedAt || t.createdAt || '');
+  let list = topics.slice();
+  if (boardCat !== 'all') list = list.filter(t => t.category === boardCat);
+  if (boardStatus === 'active') list = list.filter(t => t.status === 'open');
+  else if (boardStatus !== 'all') list = list.filter(t => t.status === boardStatus);
+  const voteN = t => votes.filter(v => v.topicId === t.id).length;
+  list.sort((a, b) => (b.pinned - a.pinned) || (boardSort === 'votes' ? voteN(b) - voteN(a) : 0) || String(lastAct(b)).localeCompare(String(lastAct(a))));
+
+  let html = `<div class="section-toolbar">
+    <h2>討論區</h2>
+    <button class="btn primary" id="newTopicBtn">＋ 發起討論</button></div>
+  <p class="view-caption">籌備期的腦力激盪都可以丟在這裡：一個主題一串討論，覺得好的按 <b>+1</b>，定案的由總召標「已採納」。所有開通的同工都看得到。</p>
+  <div class="section-toolbar">
+    <select id="boardCat"><option value="all">全部分類</option>${Object.entries(BOARD_CATS).map(([v, l]) => `<option value="${v}" ${boardCat === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    <select id="boardStatus">${[['active', '討論中'], ['adopted', '已採納'], ['closed', '已結束'], ['all', '全部']].map(([v, l]) => `<option value="${v}" ${boardStatus === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    <select id="boardSort"><option value="recent" ${boardSort === 'recent' ? 'selected' : ''}>最新回應</option><option value="votes" ${boardSort === 'votes' ? 'selected' : ''}>最多 +1</option></select>
+  </div><div class="board-list">`;
+  if (!list.length) html += `<div class="empty-hint">${topics.length ? '這個篩選條件下沒有討論。' : '還沒有人發起討論，第一個點子就由你開始吧！'}</div>`;
+  list.forEach(t => {
+    const rs = replies.filter(r => r.topicId === t.id).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+    const n = voteN(t), voted = votes.some(v => v.topicId === t.id && v.accountId === me);
+    const open = boardOpen.has(t.id); const isAuthor = t.authorAccountId === me;
+    const dept = getDept(t.deptId);
+    html += `<div class="topic ${t.pinned ? 'pinned' : ''} ts-${t.status}">
+      <div class="topic-head" data-toggle-topic="${t.id}">
+        <button class="vote-btn ${voted ? 'on' : ''}" data-vote="${t.id}" title="${voted ? '取消 +1' : '+1'}">▲<b>${n}</b></button>
+        <div class="topic-main">
+          <div class="topic-title">${t.pinned ? '<span class="pin">置頂</span>' : ''}${t.status !== 'open' ? `<span class="tstat">${BOARD_STATUS[t.status]}</span>` : ''}${esc(t.title)}</div>
+          <div class="topic-meta">${BOARD_CATS[t.category] || '其他'}${dept ? '・' + esc(dept.name) : ''}・${esc(t.authorName || '')}・${relTime(t.createdAt)}・💬 ${rs.length}</div>
+        </div>
+      </div>`;
+    if (open) {
+      html += `<div class="topic-body">
+        ${t.body ? `<div class="topic-text">${esc(t.body)}</div>` : ''}
+        <div class="topic-actions">
+          ${isAuthor || mod ? `<button class="btn small" data-edit-topic="${t.id}">編輯</button><button class="btn small danger" data-del-topic="${t.id}">刪除</button>` : ''}
+          ${mod ? `<button class="btn small" data-pin="${t.id}">${t.pinned ? '取消置頂' : '置頂'}</button>
+            ${t.status !== 'adopted' ? `<button class="btn small" data-tstat="${t.id}:adopted">標記已採納</button>` : ''}
+            ${t.status !== 'closed' ? `<button class="btn small" data-tstat="${t.id}:closed">結束討論</button>` : ''}
+            ${t.status !== 'open' ? `<button class="btn small" data-tstat="${t.id}:open">重新開啟</button>` : ''}` : ''}
+        </div>
+        <div class="replies">${rs.map(r => `<div class="reply"><div class="reply-meta">${esc(r.authorName || '')}・${relTime(r.createdAt)}
+            ${r.authorAccountId === me || mod ? `<button class="link-btn" data-del-reply="${r.id}">刪除</button>` : ''}</div><div class="reply-text">${esc(r.body)}</div></div>`).join('')}</div>
+        ${t.status === 'closed' ? '<p class="hint-text">這個討論已結束。</p>' : `<div class="reply-box"><textarea rows="2" id="rb_${t.id}" placeholder="回應或補充想法…"></textarea><button class="btn primary small" data-reply="${t.id}">送出</button></div>`}
+      </div>`;
+    }
+    html += `</div>`;
+  });
+  html += `</div>`;
+  root.innerHTML = html;
+
+  document.getElementById('boardCat').addEventListener('change', e => { boardCat = e.target.value; renderBoard(); });
+  document.getElementById('boardStatus').addEventListener('change', e => { boardStatus = e.target.value; renderBoard(); });
+  document.getElementById('boardSort').addEventListener('change', e => { boardSort = e.target.value; renderBoard(); });
+  document.getElementById('newTopicBtn').addEventListener('click', () => openTopicEditor(null));
+  root.querySelectorAll('[data-toggle-topic]').forEach(el => el.addEventListener('click', e => {
+    if (e.target.closest('button')) return;
+    const id = el.getAttribute('data-toggle-topic'); boardOpen.has(id) ? boardOpen.delete(id) : boardOpen.add(id); renderBoard();
+  }));
+  root.querySelectorAll('[data-vote]').forEach(b => b.addEventListener('click', async e => {
+    e.stopPropagation();
+    const tid = b.getAttribute('data-vote'); const vid = 'v_' + tid + '_' + me;
+    if (DATA.boardVotes.some(v => v.id === vid)) DATA.boardVotes = DATA.boardVotes.filter(v => v.id !== vid);
+    else DATA.boardVotes.push({ id: vid, topicId: tid, accountId: me });
+    await save(); renderBoard();
+  }));
+  root.querySelectorAll('[data-reply]').forEach(b => b.addEventListener('click', async () => {
+    const tid = b.getAttribute('data-reply'); const box = document.getElementById('rb_' + tid);
+    const body = box.value.trim(); if (!body) return;
+    DATA.boardReplies.push({ id: uid('rp'), topicId: tid, body, authorAccountId: me, authorName: actorName(), createdAt: new Date().toISOString() });
+    await save(); renderBoard();
+  }));
+  root.querySelectorAll('[data-del-reply]').forEach(b => b.addEventListener('click', async () => {
+    if (!confirm('刪除這則回應？')) return;
+    DATA.boardReplies = DATA.boardReplies.filter(r => r.id !== b.getAttribute('data-del-reply'));
+    await save(); renderBoard();
+  }));
+  root.querySelectorAll('[data-edit-topic]').forEach(b => b.addEventListener('click', () => openTopicEditor(DATA.boardTopics.find(t => t.id === b.getAttribute('data-edit-topic')))));
+  root.querySelectorAll('[data-del-topic]').forEach(b => b.addEventListener('click', async () => {
+    const t = DATA.boardTopics.find(x => x.id === b.getAttribute('data-del-topic'));
+    if (!confirm(`刪除「${t.title}」和底下所有回應？`)) return;
+    DATA.boardTopics = DATA.boardTopics.filter(x => x.id !== t.id);
+    DATA.boardReplies = DATA.boardReplies.filter(r => r.topicId !== t.id);
+    DATA.boardVotes = DATA.boardVotes.filter(v => v.topicId !== t.id);
+    logActivity(DATA, `刪除討論「${t.title}」`);
+    await save(); renderBoard();
+  }));
+  root.querySelectorAll('[data-pin]').forEach(b => b.addEventListener('click', async () => {
+    const t = DATA.boardTopics.find(x => x.id === b.getAttribute('data-pin')); t.pinned = !t.pinned; t.updatedAt = new Date().toISOString();
+    await save(); renderBoard();
+  }));
+  root.querySelectorAll('[data-tstat]').forEach(b => b.addEventListener('click', async () => {
+    const [id, st] = b.getAttribute('data-tstat').split(':'); const t = DATA.boardTopics.find(x => x.id === id);
+    t.status = st; t.updatedAt = new Date().toISOString();
+    logActivity(DATA, `討論「${t.title}」標記為「${BOARD_STATUS[st]}」`);
+    await save(); renderBoard();
+  }));
+}
+
+function openTopicEditor(t) {
+  const isNew = !t; t = t || { title: '', body: '', category: 'idea', deptId: null };
+  showModal(isNew ? '發起討論' : '編輯討論', `
+    <div class="field"><label>標題 *</label><input type="text" id="f_tp_title" value="${esc(t.title)}" placeholder="一句話說出你的點子或問題"></div>
+    <div class="field-row">
+      <div class="field"><label>分類</label><select id="f_tp_cat">${Object.entries(BOARD_CATS).map(([v, l]) => `<option value="${v}" ${t.category === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      <div class="field"><label>相關部門</label><select id="f_tp_dept"><option value="">（不限）</option>${DATA.departments.map(d => `<option value="${d.id}" ${t.deptId === d.id ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</select></div>
+    </div>
+    <div class="field"><label>內容</label><textarea id="f_tp_body" rows="6" placeholder="想法、理由、需要誰幫忙…">${esc(t.body || '')}</textarea></div>`,
+    `<button class="btn" id="cancelBtn">取消</button><button class="btn primary" id="submitBtn">${isNew ? '發布' : '儲存'}</button>`);
+  document.getElementById('cancelBtn').addEventListener('click', closeModal);
+  document.getElementById('submitBtn').addEventListener('click', async () => {
+    const title = document.getElementById('f_tp_title').value.trim();
+    if (!title) { alert('請輸入標題'); return; }
+    const now = new Date().toISOString();
+    Object.assign(t, { title, category: document.getElementById('f_tp_cat').value, deptId: document.getElementById('f_tp_dept').value || null,
+      body: document.getElementById('f_tp_body').value.trim(), updatedAt: now });
+    if (isNew) {
+      Object.assign(t, { id: uid('tp'), authorAccountId: myAccountId(), authorName: actorName(), status: 'open', pinned: false, createdAt: now });
+      DATA.boardTopics.push(t); boardOpen.add(t.id);
+      logActivity(DATA, `發起討論「${title}」`);
+    }
+    await save(); closeModal(); renderBoard();
+  });
+}
+
+/* ---------- 重新載入雲端資料：看到別人剛才的修改（尚未做即時同步前的替代） ---------- */
+let lastCloudLoad = Date.now();
+async function reloadCloud(silent) {
+  if (!Cloud.isEnabled() || !CLOUD_ACCOUNT) return;
+  const btn = document.getElementById('refreshBtn');
+  try {
+    if (btn) { btn.disabled = true; btn.textContent = '更新中…'; }
+    setSyncState('saving');
+    DATA = await loadDataAsync();
+    migrateRoleCaps();
+    applyCloudIdentity(CLOUD_ACCOUNT);
+    lastCloudLoad = Date.now();
+    renderBell(); renderView();
+    setSyncState('ok');
+  } catch (e) {
+    setSyncState('error', e.message || String(e));
+    if (!silent) alert(friendlyError('更新失敗', e));
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '↻ 更新'; }
+  }
+}
+document.getElementById('refreshBtn').addEventListener('click', () => reloadCloud(false));
+/* 切到討論區或籌備進度時，資料超過一分鐘沒更新就自動抓最新的 */
+document.getElementById('tabbar').addEventListener('click', e => {
+  const b = e.target.closest('.tab-btn'); if (!b) return;
+  const v = b.getAttribute('data-view');
+  if ((v === 'board' || v === 'tasks') && Date.now() - lastCloudLoad > 60000) reloadCloud(true);
+});
+
 /* ---------- 深淺色：預設跟系統，按鈕可切換並記住 ---------- */
 (function initTheme() {
   let saved = null;
@@ -2453,9 +2984,9 @@ function renderCampers() {
   });
 })();
 
-const VIEWS = { departments: renderDepartments, staff: renderStaff, campers: renderCampers, rooms: renderRooms, rollcall: renderRollCall, squadmgmt: renderSquads, timetable: renderTimetable, rundown: renderRundown, live: renderLive, incidents: renderIncidents, scores: renderScores, notices: renderNotices, playbook: renderPlaybook, roles: renderRoles, log: renderLog };
+const VIEWS = { tasks: renderTasks, board: renderBoard, departments: renderDepartments, staff: renderStaff, campers: renderCampers, rooms: renderRooms, rollcall: renderRollCall, squadmgmt: renderSquads, timetable: renderTimetable, rundown: renderRundown, live: renderLive, incidents: renderIncidents, scores: renderScores, notices: renderNotices, playbook: renderPlaybook, roles: renderRoles, log: renderLog };
 
-function renderView() { (VIEWS[currentView] || renderDepartments)(); }
+function renderView() { (VIEWS[currentView] || renderTasks)(); renderReminders(); }
 
 function renderRoleSelect() {
   /* 雲端模式下身份由登入決定，沒有切換選單 */
@@ -2628,6 +3159,8 @@ async function boot() {
     DATA = await loadDataAsync();
     migrateRoleCaps();
     applyCloudIdentity(acct);
+    lastCloudLoad = Date.now();
+    document.getElementById('refreshBtn').hidden = false;
     showApp();
     renderBell();
     renderView();
@@ -2701,6 +3234,8 @@ document.getElementById('applyForm').addEventListener('submit', async e => {
   btn.disabled = true; btn.textContent = '送出中…';
   try {
     const status = await Cloud.requestAccess(identity, name, note, deptIds);
+    /* 名單內的總召信箱（bootstrap_admins）會直接開通，不必等審核 */
+    if (status === 'active') { await boot(); return; }
     showWait({ status, requestedIdentity: identity });
   } catch (err) {
     setAuthError('applyError', '送出失敗：' + (err.message || err));

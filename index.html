@@ -143,14 +143,17 @@
           <label class="role-label" for="roleSelect">目前登入帳號</label>
           <select id="roleSelect"></select>
         </span>
+        <button class="btn small" id="refreshBtn" type="button" hidden title="重新載入，看到別人最新的修改">↻ 更新</button>
         <button class="btn small theme-btn" id="themeBtn" type="button" aria-label="切換深淺色">◐</button>
         <button class="btn small" id="logoutBtn" hidden>登出</button>
       </div>
     </header>
 
     <nav class="tabbar" id="tabbar" aria-label="功能分頁">
-      <div class="tab-group"><span class="tab-phase">① 建立組織</span>
-        <button class="tab-btn active" data-view="departments">部門管理</button>
+      <div class="tab-group"><span class="tab-phase">① 籌備與組織</span>
+        <button class="tab-btn active" data-view="tasks">籌備進度<span class="tab-badge" id="taskBadge" hidden></span></button>
+        <button class="tab-btn" data-view="board">討論區</button>
+        <button class="tab-btn" data-view="departments">部門管理</button>
         <button class="tab-btn" data-view="staff">同工名單</button>
       </div>
       <div class="tab-group"><span class="tab-phase">② 編組人員</span>
@@ -176,6 +179,7 @@
       </div>
     </nav>
 
+    <div id="reminderBar" class="reminder-bar" hidden></div>
     <main id="view-root"></main>
   </div>
 

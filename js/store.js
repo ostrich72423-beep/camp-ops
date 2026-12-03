@@ -169,9 +169,68 @@ function seedData() {
   return { campDays, departments, staff, roles, deptCaps, accounts, divisions, squads, scoreEntries, agendaItems, duties, incidents, activityLog,
     rundownSessions: seedRundown(), deptSchedule: seedDeptSchedule(),
     milestones: seedMilestones(), planbook: seedPlanbook(),
+    campSessions: seedCampSessions(), prepTasks: seedPrepTasks(),
+    boardTopics: seedBoardTopics(), boardReplies: seedBoardReplies(), boardVotes: [],
     campers: seedCampers(),
     buildings: seedBuildings(), floors: seedFloors(), rooms: seedRooms(),
     rollCall: seedRollCall(), notifications: seedNotifications() };
+}
+
+/* ---------- 籌備期：營隊日期、各部門籌備／執行項目、討論區 ---------- */
+function isoDate(d) { const p = n => String(n).padStart(2, '0'); return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()); }
+function addDays(iso, n) { const d = new Date(iso + 'T00:00:00'); d.setDate(d.getDate() + n); return isoDate(d); }
+function todayIso() { return isoDate(new Date()); }
+
+function seedCampSessions() {
+  /* 示範用：營隊訂在今天起約 10 週後，讓甘特圖有東西看 */
+  const start = addDays(todayIso(), 70);
+  return [{ id: 'current', name: '青少年營隊', startDate: start, endDate: addDays(start, 4) }];
+}
+function seedPrepTasks() {
+  const t = todayIso();
+  const T = (deptId, title, s, e, status, ownerStaffId, phase) => ({ id: uid('tk'), deptId, title, phase: phase || 'prep',
+    startDate: addDays(t, s), dueDate: addDays(t, e), ownerStaffId: ownerStaffId || null, status: status || 'todo', notes: '', remindDays: 3 });
+  return [
+    T('d_admin', '場地簽約與訂金', -21, -7, 'done', 's_wang'),
+    T('d_admin', '報名表單上線', -5, 2, 'doing', 's_wang'),
+    T('d_admin', '保險名單送出', 40, 60, 'todo'),
+    T('d_program', '主題與晚會企劃初稿', -10, 5, 'doing', 's_wu'),
+    T('d_program', '遊戲關卡設計', 5, 30, 'todo', 's_wu'),
+    T('d_program', '開幕式彩排', 66, 69, 'todo', null, 'exec'),
+    T('d_life', '隊輔招募與培訓', -3, 35, 'doing', 's_chen'),
+    T('d_life', '分房分隊定稿', 50, 63, 'todo', 's_chang'),
+    T('d_worship', '敬拜歌單與練團', 20, 60, 'todo'),
+    T('d_med', '醫藥箱與保險確認', 45, 65, 'todo'),
+    T('d_admin', '購買物資', -8, -2, 'blocked', 's_wang')
+  ];
+}
+function seedBoardTopics() {
+  const now = new Date().toISOString();
+  return [
+    { id: 'tp_demo1', title: '今年主題的方向？', body: '想聽大家的想法：今年要延續去年的「UPGRADE」，還是換一個新主題？歡迎直接丟關鍵字。', category: 'idea', deptId: null,
+      authorAccountId: 'a_admin', authorName: '總召', status: 'open', pinned: true, createdAt: now, updatedAt: now },
+    { id: 'tp_demo2', title: '晚會可以加入學員自己的見證時間', body: '去年學員回饋說最有感的是同儕分享，可以考慮每晚留 10 分鐘。', category: 'program', deptId: 'd_program',
+      authorAccountId: 'a_program', authorName: '吳姿穎', status: 'open', pinned: false, createdAt: now, updatedAt: now }
+  ];
+}
+function seedBoardReplies() {
+  return [{ id: 'rp_demo1', topicId: 'tp_demo2', body: '贊成，生活輔導部可以幫忙先找願意分享的學員。', authorAccountId: 'a_chen', authorName: '陳姵妤', createdAt: new Date().toISOString() }];
+}
+
+/* 雲端第一次建庫時用的種子：只留制度與架構（部門、角色、管制點、企劃書、流程範本），
+   不放示範的同工、學員、積分與事件——那些是假的人名，正式資料庫不該出現。 */
+function cloudSeedData() {
+  const d = seedData();
+  ['staff', 'campers', 'rollCall', 'scoreEntries', 'incidents', 'duties', 'activityLog', 'notifications',
+   'prepTasks', 'boardTopics', 'boardReplies', 'boardVotes', 'accounts'].forEach(k => { d[k] = []; });
+  const nullStaff = o => Object.keys(o).forEach(k => { if (/StaffId$/.test(k)) o[k] = null; });
+  ['divisions', 'squads', 'floors', 'rooms', 'buildings'].forEach(k => (d[k] || []).forEach(nullStaff));
+  (d.squads || []).forEach(q => { q.score = 0; });
+  d.campSessions = [{ id: 'current', name: '青少年營隊', startDate: '', endDate: '' }];
+  /* 內建總召要有全部能力。種子只列了舊的 9 項，整批同步時會把資料庫裡新增的能力刪掉 */
+  if (typeof CAPS !== 'undefined') (d.roles || []).forEach(r => { if (r.builtin) r.caps = Object.keys(CAPS); });
+  d.activityLog = [{ id: uid('log'), ts: nowStr(), text: '資料庫建立完成，已載入部門、角色、籌備管制點與企劃書範本' }];
+  return d;
 }
 
 /* 學員種子：gender M/F；squadId/roomId 為 null 代表未編入（供自動分配示範） */
@@ -362,7 +421,7 @@ function nowStr() {
 /* 雲端模式：資料在 Supabase，多人共用。未設定金鑰時自動退回本機模式。 */
 async function loadDataAsync() {
   if (typeof Cloud !== 'undefined' && Cloud.isEnabled()) {
-    await Cloud.seedIfEmpty(seedData());   // 資料庫全空時自動匯入種子資料
+    await Cloud.seedIfEmpty(cloudSeedData());   // 資料庫全空時自動匯入（只含制度與架構，不含示範人名）
     return await Cloud.loadAll();
   }
   return loadData();
@@ -401,6 +460,9 @@ function loadData() {
     if (!parsed.deptSchedule) { parsed.deptSchedule = seedDeptSchedule(); migrated = true; }
     if (!parsed.milestones) { parsed.milestones = seedMilestones(); migrated = true; }
     if (!parsed.planbook) { parsed.planbook = seedPlanbook(); migrated = true; }
+    if (!parsed.campSessions) { parsed.campSessions = seedCampSessions(); migrated = true; }
+    if (!parsed.prepTasks) { parsed.prepTasks = seedPrepTasks(); migrated = true; }
+    if (!parsed.boardTopics) { parsed.boardTopics = seedBoardTopics(); parsed.boardReplies = seedBoardReplies(); parsed.boardVotes = []; migrated = true; }
     /* v2.1 遷移：大隊正規化 + 學員 + 寢室 */
     if (!parsed.divisions) {
       const names = [];

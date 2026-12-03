@@ -30,6 +30,12 @@ const Cloud = (function () {
   */
   const COLLECTIONS = [
     {
+      /* 營隊本身（名稱、日期）。其他表的 session_id 都參照它，所以排第一；只有一列，不刪除 */
+      key: 'campSessions', table: 'camp_sessions', order: 'id', noDelete: true,
+      toRow: c => ({ id: c.id, name: c.name || '青少年營隊', start_date: c.startDate || null, end_date: c.endDate || null }),
+      fromRow: r => ({ id: r.id, name: r.name, startDate: r.start_date || '', endDate: r.end_date || '' })
+    },
+    {
       key: 'campDays', table: 'camp_days', order: 'day_index',
       toRow: d => ({ id: d.id, session_id: 'current', day_index: d.index, label: d.label }),
       fromRow: r => ({ id: r.id, index: r.day_index, label: r.label })
@@ -332,6 +338,47 @@ const Cloud = (function () {
       toRow: (p, i) => ({ id: p.id, session_id: 'current', title: p.title, content: p.content || null, sort_order: i }),
       fromRow: r => ({ id: r.id, title: r.title, content: r.content || '' }),
       uuidId: true
+    },
+    {
+      /* 各部門籌備／執行項目（甘特圖）。參照 departments 與 staff */
+      key: 'prepTasks', table: 'prep_tasks', order: 'sort_order',
+      toRow: (t, i) => ({
+        id: t.id, session_id: 'current', dept_id: t.deptId || null, title: t.title, phase: t.phase || 'prep',
+        start_date: t.startDate || null, due_date: t.dueDate || null, owner_staff_id: t.ownerStaffId || null,
+        status: t.status || 'todo', notes: t.notes || null, remind_days: t.remindDays == null ? 3 : t.remindDays,
+        sort_order: i, done_at: t.doneAt || null
+      }),
+      fromRow: r => ({
+        id: r.id, deptId: r.dept_id, title: r.title, phase: r.phase, startDate: r.start_date || '', dueDate: r.due_date || '',
+        ownerStaffId: r.owner_staff_id, status: r.status, notes: r.notes || '', remindDays: r.remind_days, doneAt: r.done_at || null
+      })
+    },
+    {
+      /* 討論區：主題 → 回覆 → +1。三張表各自一個集合，
+         這樣別人按 +1 或回覆時，不會去改到作者的主題列（RLS 只讓作者與管理者改主題） */
+      key: 'boardTopics', table: 'board_topics', order: 'created_at',
+      toRow: t => ({
+        id: t.id, session_id: 'current', title: t.title, body: t.body || null, category: t.category || 'idea',
+        dept_id: t.deptId || null, author_account_id: t.authorAccountId || null, author_name: t.authorName || null,
+        status: t.status || 'open', pinned: !!t.pinned, created_at: t.createdAt || new Date().toISOString(), updated_at: t.updatedAt || t.createdAt || new Date().toISOString()
+      }),
+      fromRow: r => ({
+        id: r.id, title: r.title, body: r.body || '', category: r.category, deptId: r.dept_id,
+        authorAccountId: r.author_account_id, authorName: r.author_name || '', status: r.status, pinned: r.pinned,
+        createdAt: r.created_at, updatedAt: r.updated_at
+      })
+    },
+    {
+      key: 'boardReplies', table: 'board_replies', order: 'created_at',
+      toRow: r => ({ id: r.id, topic_id: r.topicId, body: r.body, author_account_id: r.authorAccountId || null,
+        author_name: r.authorName || null, created_at: r.createdAt || new Date().toISOString() }),
+      fromRow: r => ({ id: r.id, topicId: r.topic_id, body: r.body, authorAccountId: r.author_account_id,
+        authorName: r.author_name || '', createdAt: r.created_at })
+    },
+    {
+      key: 'boardVotes', table: 'board_votes', order: 'created_at',
+      toRow: v => ({ id: v.id, topic_id: v.topicId, account_id: v.accountId }),
+      fromRow: r => ({ id: r.id, topicId: r.topic_id, accountId: r.account_id })
     }
   ];
 
